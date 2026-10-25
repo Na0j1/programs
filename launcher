@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+
+import configparser
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tkinter as tk
+from pathlib import Path
+
+
+def find_applications():
+    """Lee las aplicaciones disponibles en los archivos .desktop."""
+    data_home = Path(
+        os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")
+    )
+
+    directories = [
+        data_home / "applications",
+        Path("/usr/local/share/applications"),
+        Path("/usr/share/applications"),
+    ]
+
+    applications = {}
+    seen_files = set()
+
+    for directory in directories:
+        if not directory.is_dir():
+            continue
+
+        for desktop_file in directory.rglob("*.desktop"):
+            # Evita procesar dos veces el mismo archivo.
+            real_path = desktop_file.resolve()
+
+            if real_path in seen_files:
+                continue
+
+            seen_files.add(real_path)
+
+            parser = configparser.ConfigParser(
+                interpolation=None,
+                strict=False,
+            )
+
+            parser.optionxform = str
+
+            try:
+                parser.read(desktop_file, encoding="utf-8")
+                entry = parser["Desktop Entry"]
+            except (OSError, KeyError, configparser.Error):
+                continue
+
+            if entry.get("Type") != "Application":
+                continue
+
+            if entry.getboolean("Hidden", fallback=False):
+                continue
+
+            if entry.getboolean("NoDisplay", fallback=False):
+                continue
+
+            # La primera versión no gestiona aplicaciones
+            # que necesitan una terminal propia.
+            if entry.getboolean("Terminal", fallback=False):
+                continue
+
+            name = entry.get("Name", "").strip()
+            command = entry.get("Exec", "").strip()
+
+            if not name or not command or name in applications:
+                continue
+
+            # Los códigos %U, %f, %i, etc. son marcadores
+            # especiales de los archivos .desktop.
+            command = re.sub(r"%[fFuUdDnNickvm]", "", command)
+
+            try:
+                args = shlex.split(command)
+            except ValueError:
+                continue
+
+            if not args:
+                continue
+
+            # Comprueba que el ejecutable exista.
+            if not os.path.isabs(args[0]) and shutil.which(args[0]) is None:
+                continue
+
+            applications[name] = args
+
+    return sorted(applications.items(), key=lambda item: item[0].lower())
+
+
+class PyDmenu:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("pydmenu")
+        self.root.configure(bg="#222222")
+        self.root.geometry("600x300")
+        self.root.resizable(False, False)
+
+        # Mantiene la ventana delante mientras está abierta.
+        self.root.attributes("-topmost", True)
+
+        self.applications = find_applications()
+        self.filtered = []
+
+        self.query = tk.StringVar()
+        self.query.trace_add("write", self.update_list)
+
+        self.entry = tk.Entry(
+            root,
+            textvariable=self.query,
+            font=("monospace", 14),
+            bg="#222222",
+            fg="#eeeeee",
+            insertbackground="#eeeeee",
+            relief="flat",
+            bd=0,
+        )
+        self.entry.pack(fill="x", padx=12, pady=(12, 8), ipady=6)
+
+        self.listbox = tk.Listbox(
+            root,
+            font=("monospace", 12),
+            bg="#222222",
+            fg="#eeeeee",
+            selectbackground="#5f87af",
+            selectforeground="#ffffff",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            activestyle="none",
+        )
+        self.listbox.pack(fill="both", expand=True, padx=12, pady=4)
+
+        self.status = tk.Label(
+            root,
+            text="Escribe para filtrar · Enter: ejecutar · Esc: cerrar",
+            font=("monospace", 9),
+            bg="#222222",
+            fg="#aaaaaa",
+            anchor="w",
+        )
+        self.status.pack(fill="x", padx=12, pady=(4, 10))
+
+        self.entry.bind("<Return>", self.execute)
+        self.entry.bind("<Down>", self.select_next)
+        self.entry.bind("<Up>", self.select_previous)
+        self.listbox.bind("<Double-Button-1>", self.execute)
+        self.root.bind("<Escape>", self.close)
+
+        self.update_list()
+        self.root.after(100, self.entry.focus_force)
+
+    def update_list(self, *_):
+        """Filtra las aplicaciones conforme se escribe."""
+        text = self.query.get().strip().casefold()
+
+        self.filtered = [
+            (name, command)
+            for name, command in self.applications
+            if text in name.casefold()
+        ]
+
+        self.listbox.delete(0, tk.END)
+
+        for name, _command in self.filtered:
+            self.listbox.insert(tk.END, name)
+
+        if self.filtered:
+            self.listbox.selection_set(0)
+            self.listbox.activate(0)
+
+        self.status.config(
+            text=(
+                f"{len(self.filtered)} aplicaciones"
+                if self.filtered
+                else "Sin coincidencias: Enter ejecuta el comando escrito"
+            )
+        )
+
+    def select_next(self, _event=None):
+        if not self.filtered:
+            return "break"
+
+        current = self.listbox.curselection()
+        index = current[0] if current else -1
+        index = (index + 1) % len(self.filtered)
+
+        self.listbox.selection_clear(0, tk.END)
+        self.listbox.selection_set(index)
+        self.listbox.activate(index)
+        self.listbox.see(index)
+
+        return "break"
+
+    def select_previous(self, _event=None):
+        if not self.filtered:
+            return "break"
+
+        current = self.listbox.curselection()
+        index = current[0] if current else 0
+        index = (index - 1) % len(self.filtered)
+
+        self.listbox.selection_clear(0, tk.END)
+        self.listbox.selection_set(index)
+        self.listbox.activate(index)
+        self.listbox.see(index)
+
+        return "break"
+
+    def execute(self, _event=None):
+        current = self.listbox.curselection()
+
+        if current and self.filtered:
+            # Si hay una aplicación seleccionada, la ejecuta.
+            command = self.filtered[current[0]][1]
+        else:
+            # Si no hay coincidencias, trata el texto como comando.
+            text = self.query.get().strip()
+
+            if not text:
+                return "break"
+
+            try:
+                command = shlex.split(text)
+            except ValueError:
+                self.status.config(text="Error: comillas sin cerrar")
+                return "break"
+
+            if not command:
+                return "break"
+
+        try:
+            subprocess.Popen(command, start_new_session=True)
+        except (OSError, ValueError) as error:
+            self.status.config(text=f"No se pudo ejecutar: {error}")
+            return "break"
+
+        self.close()
+        return "break"
+
+    def close(self, _event=None):
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = PyDmenu(root)
+    root.mainloop()
