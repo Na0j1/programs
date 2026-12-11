@@ -1,0 +1,941 @@
+#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""
+Lanzador (versión Tkinter, sin GTK): estilo dmenu, centrado, con pestañas abajo.
+  1 Aplicaciones  - lanzador/buscador (apps .desktop + ejecutables del PATH)
+  2 Conexiones    - mini gestor de conexiones remotas (SSH, SFTP, RDP, VNC)
+  3 Energía       - bloquear, suspender, reiniciar, apagar, salir de Qtile
+
+Teclas globales:
+  Esc            cerrar
+  Tab / Shift+Tab, Ctrl+Re/Av Pág, Alt+1..3   cambiar de pestaña
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tkinter as tk
+from pathlib import Path
+from tkinter import messagebox
+from urllib.parse import quote_plus
+
+# ───────────────────────────── Configuración ──────────────────────────────
+APP_ID = "lanzador"
+WIN_W, WIN_H = 720, 460
+CLOSE_ON_FOCUS_OUT = True          # cerrar al perder el foco (como dmenu)
+MAX_RESULTS = 40
+SEARCH_URL = "https://duckduckgo.com/?q={}"
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / APP_ID
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / APP_ID
+CONN_FILE = CONFIG_DIR / "conexiones.json"
+HIST_FILE = CACHE_DIR / "historial.json"
+
+TERMINALS = ["alacritty", "kitty", "foot", "wezterm", "st", "xterm", "urxvt",
+             "xfce4-terminal", "gnome-terminal", "konsole"]
+TERMINAL_FLAGS = {"gnome-terminal": ["--"], "wezterm": ["start", "--"],
+                  "xfce4-terminal": ["-x"]}          # por defecto: ["-e"]
+
+LOCK_CMD = ["sh", "-c",
+            "for c in 'i3lock -c 1e1e2e' slock xsecurelock "
+            "'light-locker-command -l' 'loginctl lock-session'; do "
+            "set -- $c; command -v \"$1\" >/dev/null && exec $c; done"]
+
+# (tecla, título, comando, pedir confirmación)
+# En Void con elogind, "loginctl" funciona sin root. Si no, usa p.ej. ["doas","poweroff"].
+POWER_ACTIONS = [
+    ("l", "Bloquear pantalla", LOCK_CMD, False),
+    ("s", "Suspender", ["loginctl", "suspend"], False),
+    ("e", "Cerrar sesión (salir de Qtile)",
+     ["qtile", "cmd-obj", "-o", "cmd", "-f", "shutdown"], True),
+    ("r", "Reiniciar", ["loginctl", "reboot"], True),
+    ("p", "Apagar", ["loginctl", "poweroff"], True),
+    ("c", "Recargar configuración de Qtile",
+     ["qtile", "cmd-obj", "-o", "cmd", "-f", "reload_config"], False),
+]
+
+PROTOS = {
+    "ssh": {"label": "SSH", "port": 22},
+    "sftp": {"label": "SFTP", "port": 22},
+    "rdp": {"label": "RDP", "port": 3389},
+    "vnc": {"label": "VNC", "port": 5900},
+}
+
+# Colores (Catppuccin Mocha) y fuentes
+BG, BAR_BG, ENTRY_BG = "#1e1e2e", "#181825", "#313244"
+FG, DIM, ACCENT, SEL, BORDER = "#cdd6f4", "#7f849c", "#89b4fa", "#45475a", "#45475a"
+ERR = "#f38ba8"
+FONT = ("Sans", 11)
+FONT_ENTRY = ("Sans", 14)
+FONT_LIST = ("Sans", 12)
+FONT_SMALL = ("Sans", 9)
+FONT_TAB = ("Sans", 10, "bold")
+
+
+# ───────────────────────────── Utilidades ─────────────────────────────────
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def spawn(argv, cwd=None):
+    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True, cwd=cwd)
+
+
+def find_terminal():
+    cands = []
+    if os.environ.get("TERMINAL"):
+        cands.append(os.environ["TERMINAL"])
+    cands += TERMINALS
+    for c in cands:
+        parts = shlex.split(c)
+        if parts and shutil.which(parts[0]):
+            return parts
+    return None
+
+
+def run_in_terminal(argv, hold_on_error=True):
+    term = find_terminal()
+    if not term:
+        raise RuntimeError("No encuentro ningún terminal. Define $TERMINAL o instala "
+                           "alacritty/kitty/xterm...")
+    flags = TERMINAL_FLAGS.get(os.path.basename(term[0]), ["-e"])
+    if hold_on_error:
+        script = ('if ! "$@"; then printf "\\n[Terminó con error] '
+                  'Pulsa Enter para cerrar..."; read _; fi')
+        argv = ["sh", "-c", script, "sh", *argv]
+    spawn([*term, *flags, *argv])
+
+
+def find_bin(names, pkg):
+    for n in names:
+        p = shutil.which(n)
+        if p:
+            return p
+    raise RuntimeError(f"No encuentro {' / '.join(names)}.\n"
+                       f"En Void: sudo xbps-install {pkg}")
+
+
+def score(query, text, fuzzy=True):
+    q, t = query.lower(), text.lower()
+    if not t:
+        return 0
+    if t == q:
+        return 1000
+    if t.startswith(q):
+        return 800 - len(t) * 0.1
+    i = t.find(q)
+    if i >= 0:
+        return 600 - i
+    if not fuzzy:
+        return 0
+    pos = gaps = 0
+    for ch in q:
+        f = t.find(ch, pos)
+        if f < 0:
+            return 0
+        gaps += f - pos
+        pos = f + 1
+    return max(1, 300 - gaps)
+
+
+def show_error(parent, msg):
+    messagebox.showerror("Error", msg, parent=parent)
+
+
+def ask_yes(parent, text):
+    return messagebox.askyesno("Confirmar", text, parent=parent)
+
+
+# ───────────────────────────── Widgets comunes ────────────────────────────
+class ListView:
+    """Listbox con selección controlada por teclado."""
+
+    def __init__(self, parent):
+        self.lb = tk.Listbox(parent, bg=BG, fg=FG, selectbackground=SEL,
+                             selectforeground="#ffffff", activestyle="none", bd=0,
+                             highlightthickness=0, relief="flat", font=FONT_LIST,
+                             exportselection=False, takefocus=0, selectmode="browse")
+        self.items = []
+
+    def fill(self, items, labels):
+        self.items = items
+        self.lb.delete(0, "end")
+        for text in labels:
+            self.lb.insert("end", "  " + text)
+        if items:
+            self.select(0)
+
+    def select(self, i):
+        self.lb.selection_clear(0, "end")
+        self.lb.selection_set(i)
+        self.lb.activate(i)
+        self.lb.see(i)
+
+    def index(self):
+        cs = self.lb.curselection()
+        return cs[0] if cs else None
+
+    def selected(self):
+        i = self.index()
+        return self.items[i] if i is not None and i < len(self.items) else None
+
+    def move(self, delta):
+        if not self.items:
+            return
+        i = self.index()
+        i = 0 if i is None else max(0, min(len(self.items) - 1, i + delta))
+        self.select(i)
+
+
+def make_entry(parent, var):
+    box = tk.Frame(parent, bg=ENTRY_BG, highlightthickness=1, highlightbackground=BORDER)
+    tk.Label(box, text="❯", bg=ENTRY_BG, fg=ACCENT, font=FONT_ENTRY).pack(side="left", padx=(10, 0))
+    entry = tk.Entry(box, textvariable=var, bg=ENTRY_BG, fg=FG, insertbackground=FG,
+                     relief="flat", bd=0, highlightthickness=0, font=FONT_ENTRY,
+                     selectbackground=SEL, selectforeground="#ffffff")
+    entry.pack(side="left", fill="x", expand=True, padx=8, ipady=7)
+    return box, entry
+
+
+def make_hint(parent, text=""):
+    return tk.Label(parent, text=text, bg=BG, fg=DIM, font=FONT_SMALL, anchor="w",
+                    justify="left", wraplength=WIN_W - 50)
+
+
+def key_first(widget, top):
+    """Hace que los atajos de la ventana se procesen antes que los del Entry."""
+    tags = [t for t in widget.bindtags() if t != str(top)]
+    widget.bindtags((str(top), *tags))
+
+
+def label_of(r):
+    sub = r.get("sub") or ""
+    return r["title"] + (f"   ·   {sub[:70]}" if sub else "")
+
+
+# ───────────────────────── Pestaña 1: Aplicaciones ────────────────────────
+class History:
+    def __init__(self):
+        self.data = load_json(HIST_FILE, {})
+
+    def get(self, key):
+        return self.data.get(key, 0)
+
+    def bump(self, key):
+        self.data[key] = self.data.get(key, 0) + 1
+        try:
+            save_json(HIST_FILE, self.data)
+        except OSError:
+            pass
+
+
+def desktop_dirs():
+    home = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    sysdirs = (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+    return [Path(d) / "applications" for d in [home, *sysdirs] if d]
+
+
+def parse_desktop(path):
+    data, inside = {}, False
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("["):
+                    if inside:
+                        break
+                    inside = line == "[Desktop Entry]"
+                    continue
+                if inside and "=" in line and not line.startswith("#"):
+                    k, v = line.split("=", 1)
+                    data[k.strip()] = v.strip()
+    except OSError:
+        return None
+    return data
+
+
+def exec_argv(line):
+    line = re.sub(r"%[fFuUdDnNickvm]", "", line).replace("%%", "%")
+    return shlex.split(line)
+
+
+def load_apps():
+    lang = (os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or "")[:2]
+    seen, apps = set(), []
+    for base in desktop_dirs():
+        if not base.is_dir():
+            continue
+        for dirpath, _dirs, files in os.walk(base):
+            for fn in files:
+                if not fn.endswith(".desktop"):
+                    continue
+                path = Path(dirpath) / fn
+                app_id = str(path.relative_to(base)).replace("/", "-")
+                if app_id in seen:
+                    continue
+                seen.add(app_id)
+                d = parse_desktop(path)
+                if not d or d.get("Type") != "Application" or not d.get("Exec"):
+                    continue
+                if d.get("NoDisplay", "").lower() == "true" or d.get("Hidden", "").lower() == "true":
+                    continue
+                name = d.get(f"Name[{lang}]") or d.get("Name")
+                if not name:
+                    continue
+                try:
+                    argv = exec_argv(d["Exec"])
+                except ValueError:
+                    argv = None
+                if not argv:
+                    continue
+                apps.append({
+                    "id": app_id, "name": name, "argv": argv,
+                    "exe": os.path.basename(argv[0]),
+                    "terminal": d.get("Terminal", "").lower() == "true",
+                    "path": d.get("Path", ""),
+                    "kw": " ".join([d.get(f"GenericName[{lang}]") or d.get("GenericName", ""),
+                                    d.get(f"Keywords[{lang}]") or d.get("Keywords", "")]),
+                    "desc": d.get(f"Comment[{lang}]") or d.get("Comment", ""),
+                })
+    return apps
+
+
+def load_bins():
+    seen, out = set(), []
+    for d in os.environ.get("PATH", "").split(":"):
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    if e.name not in seen and e.is_file() and os.access(e.path, os.X_OK):
+                        seen.add(e.name)
+                        out.append(e.name)
+        except OSError:
+            pass
+    return sorted(out)
+
+
+def launch_app(a):
+    if a["terminal"]:
+        run_in_terminal(a["argv"], hold_on_error=False)
+    else:
+        cwd = a["path"] if a["path"] and os.path.isdir(a["path"]) else None
+        spawn(a["argv"], cwd=cwd)
+
+
+class AppsTab:
+    title = "Aplicaciones"
+
+    def __init__(self, app, parent):
+        self.app = app
+        self.hist = History()
+        self.apps = load_apps()
+        self.bins = None            # se cargan la primera vez que hacen falta
+
+        self.frame = tk.Frame(parent, bg=BG)
+        self.var = tk.StringVar()
+        box, self.entry = make_entry(self.frame, self.var)
+        box.pack(fill="x", padx=14, pady=(14, 8))
+        make_hint(self.frame, "Enter: abrir · Ctrl+Enter: en terminal · >cmd ejecutar · "
+                              "!cmd en terminal · ?texto buscar en web").pack(
+            side="bottom", fill="x", padx=14, pady=(4, 8))
+        self.lv = ListView(self.frame)
+        self.lv.lb.pack(fill="both", expand=True, padx=14)
+        key_first(self.entry, app.root)
+        self.lv.lb.bind("<Double-Button-1>", lambda _e: self.run_selected())
+        self.lv.lb.bind("<ButtonRelease-1>", lambda _e: self.entry.focus_set())
+        self.var.trace_add("write", lambda *_: self.refresh())
+        self.refresh()
+
+    def _app_result(self, a):
+        return {"title": a["name"], "sub": a["desc"], "action": lambda a=a: launch_app(a),
+                "argv": a["argv"], "key": a["id"]}
+
+    def search(self, q):
+        q = q.strip()
+        if q[:1] in (">", "!"):
+            cmd = q[1:].strip()
+            if not cmd:
+                return []
+            if q[0] == ">":
+                return [{"title": f"Ejecutar: {cmd}", "sub": "En segundo plano",
+                         "action": lambda: spawn(["sh", "-c", cmd]),
+                         "argv": ["sh", "-c", cmd]}]
+            return [{"title": f"En terminal: {cmd}", "sub": "Se abrirá un terminal",
+                     "action": lambda: run_in_terminal(["sh", "-c", cmd]),
+                     "argv": ["sh", "-c", cmd]}]
+        if q.startswith("?"):
+            term = q[1:].strip()
+            if not term:
+                return []
+            url = SEARCH_URL.format(quote_plus(term))
+            return [{"title": f"Buscar en la web: {term}", "sub": url,
+                     "action": lambda: spawn(["xdg-open", url])}]
+        if not q:
+            ranked = sorted(self.apps, key=lambda a: (-self.hist.get(a["id"]), a["name"].lower()))
+            return [self._app_result(a) for a in ranked[:MAX_RESULTS]]
+
+        scored = []
+        for a in self.apps:
+            s = max(score(q, a["name"]), score(q, a["exe"]) * 0.9,
+                    200 if a["kw"] and q.lower() in a["kw"].lower() else 0)
+            if s > 0:
+                scored.append((s + min(self.hist.get(a["id"]), 50) * 3, a))
+        scored.sort(key=lambda x: -x[0])
+        results = [self._app_result(a) for _, a in scored[:MAX_RESULTS]]
+
+        if len(results) < MAX_RESULTS:
+            if self.bins is None:
+                self.bins = load_bins()
+            exes = {a["exe"] for a in self.apps}
+            bs = []
+            for b in self.bins:
+                if b in exes:
+                    continue
+                s = score(q, b, fuzzy=False)
+                if s > 0:
+                    bs.append((s + min(self.hist.get("bin:" + b), 50) * 3, b))
+            bs.sort(key=lambda x: -x[0])
+            for _, b in bs[:MAX_RESULTS - len(results)]:
+                results.append({"title": b, "sub": "Ejecutable del PATH",
+                                "action": lambda b=b: spawn([b]), "argv": [b],
+                                "key": "bin:" + b})
+        if not results:
+            results.append({"title": f"Ejecutar: {q}",
+                            "sub": "Sin coincidencias · se ejecutará como comando",
+                            "action": lambda: spawn(["sh", "-c", q]),
+                            "argv": ["sh", "-c", q]})
+        return results
+
+    def refresh(self):
+        results = self.search(self.var.get())
+        self.lv.fill(results, [label_of(r) for r in results])
+
+    def run_selected(self, terminal=False):
+        r = self.lv.selected()
+        if not r:
+            return
+        try:
+            if terminal and r.get("argv"):
+                run_in_terminal(r["argv"])
+            else:
+                r["action"]()
+            if r.get("key"):
+                self.hist.bump(r["key"])
+        except Exception as e:  # noqa: BLE001
+            show_error(self.app.root, str(e))
+            return
+        self.app.root.quit()
+
+    def on_show(self):
+        self.entry.focus_set()
+
+    def handle_key(self, ks, ctrl, alt, shift):
+        if ks in ("Down", "KP_Down") or (ctrl and ks == "n"):
+            self.lv.move(1)
+        elif ks in ("Up", "KP_Up") or (ctrl and ks == "p"):
+            self.lv.move(-1)
+        elif ks == "Next":
+            self.lv.move(6)
+        elif ks == "Prior":
+            self.lv.move(-6)
+        elif ks in ("Return", "KP_Enter"):
+            self.run_selected(terminal=ctrl)
+        else:
+            return False
+        return True
+
+
+# ───────────────────────── Pestaña 2: Conexiones ──────────────────────────
+def build_command(c):
+    """Devuelve (argv, necesita_terminal)."""
+    proto = c.get("proto", "ssh")
+    host = c["host"].strip()
+    user = (c.get("user") or "").strip()
+    port = str(c.get("port") or "").strip()
+    default_port = str(PROTOS[proto]["port"])
+    extra = shlex.split(c.get("opts") or "")
+    target = f"{user}@{host}" if user else host
+
+    if proto == "ssh":
+        return ["ssh"] + (["-p", port] if port else []) + extra + [target], True
+    if proto == "sftp":
+        return ["sftp"] + (["-P", port] if port else []) + extra + [target], True
+    if proto == "rdp":
+        exe = find_bin(["xfreerdp3", "xfreerdp", "sdl-freerdp3", "wlfreerdp"], "freerdp")
+        argv = [exe, f"/v:{host}:{port or default_port}"]
+        if user:
+            argv.append(f"/u:{user}")
+        argv += ["/dynamic-resolution"] + extra
+        return argv, True                  # terminal: pide la contraseña ahí
+    if proto == "vnc":
+        exe = find_bin(["vncviewer"], "tigervnc")
+        return [exe] + extra + [f"{host}::{port or default_port}"], False
+    raise RuntimeError(f"Protocolo desconocido: {proto}")
+
+
+def describe(c):
+    label = PROTOS.get(c.get("proto"), {"label": "?"})["label"]
+    if c.get("note"):
+        detail = c["note"]
+    else:
+        detail = (c["user"] + "@" if c.get("user") else "") + c.get("host", "")
+        if c.get("port"):
+            detail += ":" + str(c["port"])
+    return f"{label} · {detail}"
+
+
+def parse_ssh_config():
+    path = Path.home() / ".ssh" / "config"
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return []
+    entries, cur = [], []
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^(\w+)\s*=?\s*(.+)$", line)
+        if not m:
+            continue
+        key, val = m.group(1).lower(), m.group(2).strip()
+        if key == "host":
+            cur = []
+            for name in val.split():
+                if any(ch in name for ch in "*?!"):
+                    continue
+                e = {"name": name, "hostname": "", "user": "", "port": ""}
+                entries.append(e)
+                cur.append(e)
+        elif key in ("hostname", "user", "port"):
+            for e in cur:
+                e[key] = val
+    out = []
+    for e in entries:
+        note = (e["user"] + "@" if e["user"] else "") + (e["hostname"] or e["name"])
+        if e["port"]:
+            note += ":" + e["port"]
+        out.append({"name": e["name"], "proto": "ssh", "host": e["name"], "user": "",
+                    "port": "", "opts": "", "note": note})
+    return out
+
+
+def edit_connection(root, conn=None):
+    conn = conn or {}
+    win = tk.Toplevel(root)
+    win.title("Conexión")
+    win.configure(bg=BG)
+    win.resizable(False, False)
+    win.transient(root)
+    result = {"v": None}
+
+    frm = tk.Frame(win, bg=BG)
+    frm.pack(padx=18, pady=16)
+
+    def entry(row, label, value=""):
+        tk.Label(frm, text=label, bg=BG, fg=FG, font=FONT, anchor="e").grid(
+            row=row, column=0, sticky="e", padx=(0, 10), pady=4)
+        e = tk.Entry(frm, bg=ENTRY_BG, fg=FG, insertbackground=FG, relief="flat",
+                     font=FONT, width=34, highlightthickness=1, highlightbackground=BORDER,
+                     highlightcolor=ACCENT)
+        e.insert(0, value)
+        e.grid(row=row, column=1, sticky="ew", ipady=3, pady=4)
+        return e
+
+    name = entry(0, "Nombre", conn.get("name", ""))
+    tk.Label(frm, text="Protocolo", bg=BG, fg=FG, font=FONT, anchor="e").grid(
+        row=1, column=0, sticky="e", padx=(0, 10), pady=4)
+    proto = tk.StringVar(value=conn.get("proto", "ssh"))
+    om = tk.OptionMenu(frm, proto, *PROTOS.keys())
+    om.config(bg=ENTRY_BG, fg=FG, activebackground=SEL, activeforeground=FG,
+              relief="flat", highlightthickness=0, font=FONT, anchor="w")
+    om["menu"].config(bg=ENTRY_BG, fg=FG, activebackground=SEL, activeforeground=FG)
+    om.grid(row=1, column=1, sticky="ew", pady=4)
+    host = entry(2, "Host / IP", conn.get("host", ""))
+    port = entry(3, "Puerto (vacío = por defecto)", str(conn.get("port", "")))
+    user = entry(4, "Usuario", conn.get("user", ""))
+    opts = entry(5, "Opciones extra", conn.get("opts", ""))
+    err = tk.Label(frm, text="", bg=BG, fg=ERR, font=FONT_SMALL, anchor="w")
+    err.grid(row=6, column=0, columnspan=2, sticky="w")
+
+    def save(_e=None):
+        n, h, p = name.get().strip(), host.get().strip(), port.get().strip()
+        if not n or not h:
+            err.config(text="Nombre y host son obligatorios")
+            return
+        if p and not p.isdigit():
+            err.config(text="El puerto debe ser numérico")
+            return
+        result["v"] = {"name": n, "proto": proto.get(), "host": h, "port": p,
+                       "user": user.get().strip(), "opts": opts.get().strip()}
+        win.destroy()
+
+    btns = tk.Frame(frm, bg=BG)
+    btns.grid(row=7, column=0, columnspan=2, sticky="e", pady=(10, 0))
+    for text, cmd in (("Cancelar", win.destroy), ("Guardar", save)):
+        tk.Button(btns, text=text, command=cmd, bg=ENTRY_BG, fg=FG, activebackground=SEL,
+                  activeforeground=FG, relief="flat", bd=0, padx=14, pady=4,
+                  highlightthickness=0, font=FONT).pack(side="left", padx=4)
+
+    win.bind("<Escape>", lambda _e: win.destroy())
+    win.bind("<Return>", save)
+    win.update_idletasks()
+    x = root.winfo_rootx() + (root.winfo_width() - win.winfo_width()) // 2
+    y = root.winfo_rooty() + (root.winfo_height() - win.winfo_height()) // 2
+    win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+    name.focus_set()
+    try:
+        win.update()
+        win.grab_set()
+    except tk.TclError:
+        pass
+    root.wait_window(win)
+    return result["v"]
+
+
+class RemoteTab:
+    title = "Conexiones"
+    DEFAULT_HINT = ("Enter: conectar · Ctrl+N nueva · Ctrl+E editar · Ctrl+D borrar · "
+                    "escribe user@host y Enter para conexión rápida (SSH)")
+
+    def __init__(self, app, parent):
+        self.app = app
+        self.conns = load_json(CONN_FILE, [])
+        self._status_job = None
+
+        self.frame = tk.Frame(parent, bg=BG)
+        self.var = tk.StringVar()
+        box, self.entry = make_entry(self.frame, self.var)
+        box.pack(fill="x", padx=14, pady=(14, 8))
+        self.status = make_hint(self.frame, self.DEFAULT_HINT)
+        self.status.pack(side="bottom", fill="x", padx=14, pady=(4, 8))
+
+        bar = tk.Frame(self.frame, bg=BG)
+        bar.pack(side="bottom", fill="x", padx=14, pady=(8, 0))
+        for label, fn in [("Conectar", self.connect_selected), ("Nueva", self.new_conn),
+                          ("Editar", self.edit_conn), ("Borrar", self.delete_conn),
+                          ("Importar ~/.ssh/config", self.import_ssh)]:
+            tk.Button(bar, text=label, command=fn, bg=ENTRY_BG, fg=FG, activebackground=SEL,
+                      activeforeground=FG, relief="flat", bd=0, padx=10, pady=3,
+                      highlightthickness=0, takefocus=0, font=FONT_SMALL).pack(
+                side="left", padx=(0, 6))
+
+        self.lv = ListView(self.frame)
+        self.lv.lb.pack(fill="both", expand=True, padx=14)
+        key_first(self.entry, app.root)
+        self.lv.lb.bind("<Double-Button-1>", lambda _e: self.connect_selected())
+        self.lv.lb.bind("<ButtonRelease-1>", lambda _e: self.entry.focus_set())
+        self.var.trace_add("write", lambda *_: self.refresh())
+        self.refresh()
+
+    def save(self):
+        save_json(CONN_FILE, self.conns)
+
+    def set_status(self, text):
+        self.status.config(text=text)
+        if self._status_job:
+            self.app.root.after_cancel(self._status_job)
+        self._status_job = self.app.root.after(
+            4000, lambda: self.status.config(text=self.DEFAULT_HINT))
+
+    def visible(self, q):
+        q = q.strip()
+        if not q:
+            return sorted(self.conns, key=lambda c: (-c.get("uses", 0), c["name"].lower()))
+        out = []
+        for c in self.conns:
+            hay = (f'{c["name"]} {c.get("host", "")} {c.get("user", "")} '
+                   f'{c.get("proto", "")} {c.get("note", "")}')
+            s = max(score(q, c["name"]), 300 if q.lower() in hay.lower() else 0)
+            if s > 0:
+                out.append((s, c))
+        out.sort(key=lambda x: -x[0])
+        return [c for _, c in out]
+
+    def refresh(self, select=None):
+        conns = self.visible(self.var.get())
+        self.lv.fill(conns, [f'{c["name"]}   ·   {describe(c)}' for c in conns])
+        if select in conns:
+            self.lv.select(conns.index(select))
+
+    def selected(self):
+        return self.lv.selected()
+
+    def connect_selected(self):
+        c = self.selected()
+        if c is None:
+            text = self.var.get().strip()
+            if not text:
+                return
+            c = {"name": text, "proto": "ssh", "host": text, "user": "", "port": "", "opts": ""}
+        self.do_connect(c)
+
+    def do_connect(self, c):
+        try:
+            argv, term = build_command(c)
+            if term:
+                run_in_terminal(argv)
+            else:
+                spawn(argv)
+        except Exception as e:  # noqa: BLE001
+            show_error(self.app.root, str(e))
+            return
+        if c in self.conns:
+            c["uses"] = c.get("uses", 0) + 1
+            self.save()
+        self.app.root.quit()
+
+    def new_conn(self):
+        c = edit_connection(self.app.root)
+        if c:
+            self.conns.append(c)
+            self.save()
+            self.refresh(select=c)
+        self.entry.focus_set()
+
+    def edit_conn(self):
+        c = self.selected()
+        if not c:
+            return
+        new = edit_connection(self.app.root, c)
+        if new:
+            c.pop("note", None)
+            c.update(new)
+            self.save()
+            self.refresh(select=c)
+        self.entry.focus_set()
+
+    def delete_conn(self):
+        c = self.selected()
+        if c and ask_yes(self.app.root, f"¿Borrar la conexión «{c['name']}»?"):
+            self.conns.remove(c)
+            self.save()
+            self.refresh()
+        self.entry.focus_set()
+
+    def import_ssh(self):
+        existing = {c["name"] for c in self.conns}
+        added = 0
+        for h in parse_ssh_config():
+            if h["name"] not in existing:
+                self.conns.append(h)
+                added += 1
+        if added:
+            self.save()
+            self.refresh()
+        self.set_status(f"Importados {added} hosts desde ~/.ssh/config")
+
+    def on_show(self):
+        self.entry.focus_set()
+
+    def handle_key(self, ks, ctrl, alt, shift):
+        if ks in ("Down", "KP_Down"):
+            self.lv.move(1)
+        elif ks in ("Up", "KP_Up"):
+            self.lv.move(-1)
+        elif ks in ("Return", "KP_Enter"):
+            self.connect_selected()
+        elif ctrl and ks == "n":
+            self.new_conn()
+        elif ctrl and ks == "e":
+            self.edit_conn()
+        elif ctrl and ks == "d":
+            self.delete_conn()
+        else:
+            return False
+        return True
+
+
+# ───────────────────────── Pestaña 3: Energía ─────────────────────────────
+class PowerTab:
+    title = "Energía"
+
+    def __init__(self, app, parent):
+        self.app = app
+        self.frame = tk.Frame(parent, bg=BG)
+        make_hint(self.frame, "Enter o la tecla [X] para ejecutar · ↑↓ para moverte").pack(
+            side="bottom", fill="x", padx=14, pady=(4, 8))
+        self.lv = ListView(self.frame)
+        self.lv.lb.pack(fill="both", expand=True, padx=14, pady=(14, 0))
+        self.lv.fill(POWER_ACTIONS, [f"[{k.upper()}]    {t}" for k, t, _c, _cf in POWER_ACTIONS])
+        self.lv.lb.bind("<Double-Button-1>", lambda _e: self.run_selected())
+
+    def run_selected(self):
+        a = self.lv.selected()
+        if a:
+            self.run(a)
+
+    def run(self, action):
+        _key, title, cmd, confirm = action
+        if confirm and not ask_yes(self.app.root, f"¿{title}?"):
+            self.frame.focus_set()
+            return
+        try:
+            spawn(cmd)
+        except Exception as e:  # noqa: BLE001
+            show_error(self.app.root, str(e))
+            return
+        self.app.root.quit()
+
+    def on_show(self):
+        self.frame.focus_set()
+
+    def handle_key(self, ks, ctrl, alt, shift):
+        if ks in ("Down", "KP_Down"):
+            self.lv.move(1)
+        elif ks in ("Up", "KP_Up"):
+            self.lv.move(-1)
+        elif ks in ("Return", "KP_Enter"):
+            self.run_selected()
+        elif len(ks) == 1 and not ctrl and not alt:
+            for a in POWER_ACTIONS:
+                if a[0] == ks.lower():
+                    self.run(a)
+                    return True
+            return False
+        else:
+            return False
+        return True
+
+
+# ───────────────────────────── Ventana ────────────────────────────────────
+TAB_CLASSES = [("apps", AppsTab), ("remoto", RemoteTab), ("energia", PowerTab)]
+
+
+class Launcher:
+    def __init__(self, root, start_tab=0):
+        self.root = root
+        self.current = None
+        root.title("Lanzador")
+        root.configure(bg=ACCENT)
+        root.resizable(False, False)
+        x = (root.winfo_screenwidth() - WIN_W) // 2
+        y = (root.winfo_screenheight() - WIN_H) // 2
+        root.geometry(f"{WIN_W}x{WIN_H}+{max(x, 0)}+{max(y, 0)}")
+        try:
+            root.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+
+        main = tk.Frame(root, bg=BG)
+        main.pack(fill="both", expand=True, padx=2, pady=2)
+        bar = tk.Frame(main, bg=BAR_BG)
+        bar.pack(side="bottom", fill="x")
+        body = tk.Frame(main, bg=BG)
+        body.pack(fill="both", expand=True)
+
+        self.tabs = [cls(self, body) for _n, cls in TAB_CLASSES]
+        self.headers = []
+        for i, t in enumerate(self.tabs):
+            bar.columnconfigure(i, weight=1, uniform="tabs")
+            cell = tk.Frame(bar, bg=BAR_BG)
+            cell.grid(row=0, column=i, sticky="ew")
+            strip = tk.Frame(cell, height=2, bg=BAR_BG)
+            strip.pack(fill="x")
+            lbl = tk.Label(cell, text=f"{i + 1}  {t.title}", bg=BAR_BG, fg=DIM,
+                           font=FONT_TAB, pady=9)
+            lbl.pack(fill="x")
+            for w in (cell, lbl):
+                w.bind("<Button-1>", lambda _e, i=i: self.show(i))
+            self.headers.append((cell, strip, lbl))
+
+        root.bind("<Key>", self.on_key)
+        self._armed = False
+        root.bind("<FocusIn>", lambda _e: setattr(self, "_armed", True))
+        root.bind("<FocusOut>", self.on_focus_out)
+
+        self.show(start_tab)
+        root.after(60, self._grab_focus)
+
+    def _grab_focus(self):
+        self.root.focus_force()
+        self.tabs[self.current].on_show()
+
+    def show(self, i):
+        if self.current is not None:
+            self.tabs[self.current].frame.pack_forget()
+        self.current = i
+        self.tabs[i].frame.pack(fill="both", expand=True)
+        for j, (cell, strip, lbl) in enumerate(self.headers):
+            on = j == i
+            cell.config(bg=BG if on else BAR_BG)
+            strip.config(bg=ACCENT if on else BAR_BG)
+            lbl.config(bg=BG if on else BAR_BG, fg=FG if on else DIM)
+        self.root.after_idle(self.tabs[i].on_show)
+
+    def switch(self, delta):
+        self.show((self.current + delta) % len(self.tabs))
+
+    def on_key(self, e):
+        ks = e.keysym
+        ctrl, shift, alt = bool(e.state & 0x4), bool(e.state & 0x1), bool(e.state & 0x8)
+        if ks == "Escape":
+            self.root.quit()
+        elif alt and ks.isdigit() and 1 <= int(ks) <= len(self.tabs):
+            self.show(int(ks) - 1)
+        elif ks == "Tab" or (ctrl and ks == "Next"):
+            self.switch(1)
+        elif ks == "ISO_Left_Tab" or (ctrl and ks == "Prior"):
+            self.switch(-1)
+        elif self.tabs[self.current].handle_key(ks, ctrl, alt, shift):
+            pass
+        else:
+            return None
+        return "break"
+
+    def on_focus_out(self, _e):
+        if CLOSE_ON_FOCUS_OUT and self._armed:
+            self.root.after(250, self._check_focus)
+
+    def _check_focus(self):
+        try:
+            lost = self.root.focus_displayof() is None
+        except KeyError:
+            lost = False
+        if lost:
+            self.root.quit()
+
+
+def single_instance():
+    import fcntl
+    path = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / f"{APP_ID}.lock"
+    fh = open(path, "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(0)
+    return fh
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Lanzador con pestañas (Tkinter)")
+    parser.add_argument("-t", "--tab", choices=[n for n, _ in TAB_CLASSES], default="apps",
+                        help="pestaña inicial")
+    args = parser.parse_args()
+
+    _lock = single_instance()  # noqa: F841  (mantener referencia)
+    root = tk.Tk(baseName=APP_ID, className="Lanzador")   # WM_CLASS = lanzador / Lanzador
+    Launcher(root, [n for n, _ in TAB_CLASSES].index(args.tab))
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
