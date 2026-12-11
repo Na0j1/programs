@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 """
-Lanzador (versión Tkinter, sin GTK): estilo dmenu, centrado, con pestañas abajo.
+PyDock (versión Tkinter, sin GTK): estilo dmenu, centrado, con pestañas abajo.
   1 Aplicaciones  - lanzador/buscador (apps .desktop + ejecutables del PATH)
   2 Conexiones    - mini gestor de conexiones remotas (SSH, SFTP, RDP, VNC)
   3 Energía       - bloquear, suspender, reiniciar, apagar, salir de Qtile
@@ -24,7 +24,7 @@ from tkinter import messagebox
 from urllib.parse import quote_plus
 
 # ───────────────────────────── Configuración ──────────────────────────────
-APP_ID = "lanzador"
+APP_ID = "PyDock"
 WIN_W, WIN_H = 720, 460
 CLOSE_ON_FOCUS_OUT = True          # cerrar al perder el foco (como dmenu)
 MAX_RESULTS = 40
