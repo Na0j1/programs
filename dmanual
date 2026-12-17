@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# dmanual: busca códigos de error y referencias en tus manuales con dmenu
+# Necesita: dmenu, pdfgrep, zathura, zathura-pdf-mupdf
+set -u
+
+DIR=${MANUALES:-$HOME/manuales}
+TERM_CMD=${TERMINAL:-st}
+STYLE=(-i -l 15 -nb '#1e1e2e' -nf '#cdd6f4' -sb '#45475a' -sf '#89b4fa')
+ROJO=(-sb '#f38ba8' -sf '#1e1e2e')
+TODOS='@todos'
+
+die() { dmenu "${STYLE[@]}" "${ROJO[@]}" -p "$1" </dev/null >/dev/null; exit 1; }
+
+for c in pdfgrep zathura; do
+    command -v "$c" >/dev/null || die "Falta instalar $c"
+done
+cd "$DIR" 2>/dev/null || die "No existe $DIR"
+
+# "49.38.07" encuentra también 49-38-07, 49 38 07 y 493807
+patron() {
+    printf '%s' "$1" | sed -E \
+        -e 's/^[ ._-]+//; s/[ ._-]+$//' \
+        -e 's/[][\\^$*+?(){}|]/\\&/g' \
+        -e 's/[ ._-]+/[ ._-]*/g'
+}
+
+buscar() {   # $1 carpeta, $2 patrón. Rellena rutas, paginas y lineas
+    rutas=() paginas=() lineas=()
+    local f p txt
+    while IFS= read -r -d '' f; do
+        f=${f#./}
+        if [[ $f == *.md ]]; then
+            while IFS=: read -r p txt; do
+                rutas+=("$f"); paginas+=("$p")
+                lineas+=("$f  l.$p  $txt")
+            done < <(grep -inE -e "$2" -- "$f")
+        else
+            while IFS=: read -r p txt; do
+                [[ $p =~ ^[0-9]+$ ]] || continue
+                rutas+=("$f"); paginas+=("$p")
+                lineas+=("$f  p.$p  $txt")
+            done < <(pdfgrep --cache -in -e "$2" -- "$f" 2>/dev/null | tr -s ' \t' ' ')
+        fi
+    done < <(find -L "$1" -type f \( -iname '*.pdf' -o -iname '*.md' \) -print0 | sort -z)
+}
+
+abrir() {    # $1 ruta, $2 página o línea
+    if [[ $1 == *.md ]]; then
+        setsid -f "$TERM_CMD" -e vim "+$2" -- "$DIR/$1" >/dev/null 2>&1
+    else
+        setsid -f zathura -P "$2" -- "$DIR/$1" >/dev/null 2>&1
+    fi
+}
+
+while true; do
+    modelo=$( { echo "$TODOS"
+                find -L . -type f -iname '*.pdf' -printf '%h\n' | sed 's|^\./||' | sort -u
+              } | dmenu "${STYLE[@]}" -p 'modelo') || exit 0
+    [[ $modelo == "$TODOS" ]] && donde=. || donde=$modelo
+    [[ -d $donde ]] || continue
+
+    color=() aviso='error o referencia'
+    while true; do
+        q=$(dmenu "${STYLE[@]}" "${color[@]}" -p "$aviso" </dev/null) || break   # Esc: a modelos
+        pat=$(patron "$q")
+        [[ -n $pat ]] || continue
+        buscar "$donde" "$pat"
+        if ((${#lineas[@]} == 0)); then
+            color=("${ROJO[@]}") aviso="Sin resultados para $q"
+            continue
+        fi
+        color=() aviso='error o referencia'
+        sel=$(for i in "${!lineas[@]}"; do printf '%3d  %s\n' $((i + 1)) "${lineas[i]}"; done |
+              dmenu "${STYLE[@]}" -p "$q (${#lineas[@]})") || continue           # Esc: otra búsqueda
+        [[ $sel =~ ^\ *([0-9]+)\ \  ]] || continue
+        i=$((10#${BASH_REMATCH[1]} - 1))
+        [[ -n ${rutas[i]:-} ]] || continue
+        abrir "${rutas[i]}" "${paginas[i]}"
+        exit 0
+    done
+done

@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# dmdock: conexiones remotas con dmenu
+set -u
+
+CONNS=${XDG_CONFIG_HOME:-$HOME/.config}/dmdock/conexiones
+TERM_CMD=${TERMINAL:-st}
+STYLE=(-i -l 15 -nb '#1e1e2e' -nf '#cdd6f4' -sb '#45475a' -sf '#89b4fa')
+
+if [[ ! -e $CONNS ]]; then
+    (umask 077; mkdir -p "${CONNS%/*}"; cat > "$CONNS") <<'EOF'
+# Una conexión por línea:  Nombre | comando
+# Sobremesa SSH  | ssh usuario@sobremesa
+# Raspberry SFTP | sftp pi@raspberry
+# Sobremesa RDP  | xfreerdp /v:sobremesa /u:usuario /dynamic-resolution
+# Sobremesa VNC  | vncviewer sobremesa::5900
+EOF
+fi
+
+term() {
+    setsid -f "$TERM_CMD" -e sh -c \
+        'sh -c "$1" || { printf "\n[Terminó con error] Pulsa Enter..."; read _; }' \
+        sh "$1" >/dev/null 2>&1
+}
+
+list=$(
+    awk -F'|' '!/^[ \t]*(#|$)/ && NF >= 2 {
+        name = $1; cmd = substr($0, index($0, "|") + 1)
+        gsub(/^[ \t]+|[ \t]+$/, "", name); gsub(/^[ \t]+|[ \t]+$/, "", cmd)
+        print name "\t" cmd
+    }' "$CONNS"
+    [[ -r $HOME/.ssh/config ]] && awk 'tolower($1) == "host" {
+        for (i = 2; i <= NF; i++)
+            if ($i !~ /[*?!#]/) print $i "\tssh " $i
+    }' "$HOME/.ssh/config"
+)
+
+choice=$( { [[ -n $list ]] && cut -f1 <<< "$list"; echo '@editar'; } |
+    dmenu "${STYLE[@]}" -p 'conectar') || exit 0
+[[ -n $choice ]] || exit 0
+
+if [[ $choice == @editar ]]; then
+    printf -v q '%q' "$CONNS"
+    term "${EDITOR:-vim} $q"
+    exit
+fi
+
+while IFS=$'\t' read -r name cmd; do
+    if [[ $name == "$choice" ]]; then
+        case $cmd in
+            ssh\ *|sftp\ *|xfreerdp*) term "$cmd" ;;
+            *) setsid -f sh -c "$cmd" >/dev/null 2>&1 ;;
+        esac
+        exit
+    fi
+done <<< "$list"
+
+printf -v q '%q' "$choice"
+term "ssh -- $q"
